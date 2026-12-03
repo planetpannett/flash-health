@@ -1,0 +1,38 @@
+[package]
+name = "flash-health"
+version = "1.1.1"
+edition = "2021"
+description = "Flash Health - drive health and S.M.A.R.T. monitor for Windows"
+authors = ["Anthony Pannett"]
+license = "MIT"
+default-run = "FlashHealth"
+
+[[bin]]
+name = "FlashHealth"
+path = "src/main.rs"
+
+# The installer embeds target/release/FlashHealth.exe, so build the app first.
+[[bin]]
+name = "FlashHealth-Setup"
+path = "src/bin/setup.rs"
+required-features = ["installer"]
+
+[dependencies]
+# Pinned so the UI code always builds against the same egui API.
+eframe = "=0.29.1"
+
+[build-dependencies]
+winresource = "0.1"
+
+[features]
+# Lets the Windows SMART backend be type-checked on other platforms.
+wincheck = []
+# Builds the setup wizard (FlashHealth-Setup.exe).
+installer = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

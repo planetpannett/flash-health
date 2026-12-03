@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- drive body -->
+  <rect x="38" y="14" width="180" height="230" rx="20" fill="#2E3A4B"/>
+  <rect x="38" y="10" width="180" height="226" rx="20" fill="#4E6078"/>
+  <!-- screws -->
+  <circle cx="60" cy="32" r="8" fill="#D5DCE6"/><circle cx="196" cy="32" r="8" fill="#D5DCE6"/>
+  <circle cx="60" cy="214" r="8" fill="#D5DCE6"/><circle cx="196" cy="214" r="8" fill="#D5DCE6"/>
+  <!-- recess -->
+  <path d="M128 26 a76 76 0 0 1 48 135 v12 l20 22 v14 h-136 v-14 l20 -22 v-12 a76 76 0 0 1 48 -135 z" fill="#2B374A"/>
+  <!-- platter -->
+  <circle cx="128" cy="102" r="64" fill="#D9E0E9"/>
+  <path d="M128 102 L104 42 A64 64 0 0 1 142 39 Z" fill="#EEF2F7"/>
+  <path d="M128 102 L186 128 A64 64 0 0 1 170 150 Z" fill="#EEF2F7"/>
+  <!-- spindle -->
+  <circle cx="128" cy="102" r="19" fill="#F7931E"/>
+  <circle cx="128" cy="102" r="8" fill="#2B374A"/>
+  <!-- actuator arm -->
+  <path d="M80 194 L124 156" stroke="#F7931E" stroke-width="15" stroke-linecap="round"/>
+  <circle cx="80" cy="194" r="15" fill="#F7931E"/>
+  <circle cx="80" cy="194" r="6" fill="#2B374A"/>
+  <!-- pulse -->
+  <polyline points="30,140 96,140 110,114 128,176 146,118 160,140 226,140"
+     fill="none" stroke="#0B1120" stroke-opacity="0.45" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="30,140 96,140 110,114 128,176 146,118 160,140 226,140"
+     fill="none" stroke="#22D36E" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
