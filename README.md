@@ -1,7 +1,12 @@
 # Flash Health
 
+<p align="center"><img src="assets/icon.png" alt="Flash Health logo" width="128"></p>
+
 A modern Rust rebuild of CrystalDiskInfo's drive health monitor for Windows, with
 light, dark and automatic (follows Windows) themes.
+
+
+![Flash Health](docs/screenshots/drive-details.png)
 
 ## Features
 
