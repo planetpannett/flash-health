@@ -639,11 +639,20 @@ fn volumes() -> Vec<(u32, Volume)> {
 
 const BUS_SPACES: u32 = 0x10;
 
-/// Storage Spaces virtual disks ("Msft Storage Space Device") are not real
-/// drives and have no S.M.A.R.T., so they are hidden from the list.
-fn is_storage_space(vendor: &str, product: &str, bus: u32) -> bool {
+/// Mounted .vhd / .vhdx files (BusTypeFileBackedVirtual).
+const BUS_FILE_VIRTUAL: u32 = 0x0F;
+
+/// Microsoft's virtual disks are not real drives and have no S.M.A.R.T., so
+/// they are hidden from the list: Storage Spaces virtual disks ("Msft Storage
+/// Space Device") and mounted VHD/VHDX files ("Msft Virtual Disk", used by
+/// Windows Backup, Dev Drive, WSL, Hyper-V and others).
+fn is_virtual_disk(vendor: &str, product: &str, bus: u32) -> bool {
     let p = product.to_ascii_lowercase();
-    bus == BUS_SPACES || p.contains("storage space") || (vendor.eq_ignore_ascii_case("msft") && p.contains("space"))
+    let msft = vendor.eq_ignore_ascii_case("msft") || p.starts_with("msft ");
+    bus == BUS_SPACES
+        || bus == BUS_FILE_VIRTUAL
+        || p.contains("storage space")
+        || (msft && (p.contains("space") || p.contains("virtual disk")))
 }
 
 /// One pool as reported by Windows Storage Management.
@@ -652,6 +661,21 @@ struct RawPool {
     members: Vec<u32>,
     /// (virtual disk name, resiliency, disk number of the virtual disk)
     vdisks: Vec<(String, String, Option<u32>)>,
+}
+
+#[cfg(test)]
+mod virtual_disk_tests {
+    use super::*;
+
+    #[test]
+    fn hides_microsoft_virtual_disks() {
+        assert!(is_virtual_disk("Msft", "Virtual Disk", 0x0B));
+        assert!(is_virtual_disk("", "Msft Virtual Disk", 0x0B));
+        assert!(is_virtual_disk("Msft", "Storage Space Device", 0x10));
+        assert!(is_virtual_disk("", "Some VHD", 0x0F));
+        assert!(!is_virtual_disk("", "Samsung SSD 990 PRO 2TB", 0x11));
+        assert!(!is_virtual_disk("WDC", "WD40EFRX-68N32N0", 0x0B));
+    }
 }
 
 fn base64(data: &[u8]) -> String {
@@ -817,7 +841,7 @@ pub fn scan() -> Vec<Disk> {
         let Some((vendor, product, rev, serial, bus, removable)) = query_device(&qh) else {
             continue;
         };
-        if is_storage_space(&vendor, &product, bus) {
+        if is_virtual_disk(&vendor, &product, bus) {
             continue;
         }
         let mut d = Disk::new(idx);
