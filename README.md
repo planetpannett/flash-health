@@ -23,6 +23,8 @@ light, dark and automatic (follows Windows) themes.
 - **Export** to text, HTML, PDF, CSV, history CSV or a PNG screenshot (saved in Documents\Flash Health)
 - NVMe **PCIe link speed**, storage pools, light / dark / auto theme, adjustable **interface size**
 - Frameless window with its own minimise / maximise / close buttons
+- **Update check**: looks for a newer release on GitHub at launch (can be turned off in Settings), shows
+  "↑ x.y.z available" next to the version number and can download and run the new setup for you
 - **Command line**: `FlashHealth.exe /report C:\report.html [/format html|pdf|csv|txt|history] [/drive 2]`
   (exit code 0 = Good, 1 = Caution, 2 = Bad, 3 = error)
 

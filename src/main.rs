@@ -8,6 +8,7 @@ mod history;
 mod monitor;
 mod settings;
 mod theme;
+mod update;
 #[cfg(windows)]
 mod tray;
 

@@ -11,6 +11,7 @@ use crate::history::{self, Range, Record};
 use crate::monitor::Monitor;
 use crate::settings::{Settings, ThemeMode};
 use crate::theme::{self, Palette};
+use crate::update::{self, Release};
 use eframe::egui::{
     self, Align, Align2, Color32, Layout, Pos2, Rect, Response, RichText, Rounding, Sense, Shape, Stroke, Ui,
 };
@@ -62,6 +63,10 @@ enum Action {
     OpenHistoryFolder,
     CloseWindow,
     PickThresholdDrive(usize),
+    CheckUpdates,
+    ShowUpdate(bool),
+    InstallUpdate,
+    OpenUrl(String),
 }
 
 /// Result messages from background jobs.
@@ -71,6 +76,20 @@ enum JobResult {
     TestAborted(u32, Result<(), String>),
     Autostart(Result<(), String>, bool),
     AutostartState(bool),
+    /// Result of an update check; the bool is true when the user asked for it.
+    Update(Result<Option<Release>, String>, bool),
+    UpdateInstall(Result<(), String>),
+}
+
+/// Where the update check has got to.
+#[derive(Clone, PartialEq)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Release),
+    Downloading(Release),
+    Failed(String),
 }
 
 /// What happened when a drive card in the sidebar was clicked.
@@ -120,6 +139,8 @@ pub struct App {
     titlebar_done: Option<bool>,
     applied_scale: f32,
     show_about: bool,
+    update: UpdateState,
+    show_update: bool,
     toast: Option<(String, Instant, Option<PathBuf>)>,
     demo: bool,
     admin: bool,
@@ -215,6 +236,17 @@ impl App {
             });
         }
 
+        // Look for a newer release on GitHub (Settings > Check for updates).
+        let check_now = s.check_updates && !demo;
+        if check_now {
+            let tx = jobs_tx.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(JobResult::Update(update::check(), false));
+                ctx.request_repaint();
+            });
+        }
+
         cc.egui_ctx.set_zoom_factor(s.ui_scale);
         let applied_scale = s.ui_scale;
 
@@ -252,6 +284,8 @@ impl App {
             titlebar_done: None,
             applied_scale,
             show_about: false,
+            update: if check_now { UpdateState::Checking } else { UpdateState::Idle },
+            show_update: false,
             toast: None,
             demo,
             admin,
@@ -459,6 +493,39 @@ impl App {
                     }
                 }
                 JobResult::AutostartState(on) => self.autostart_actual = Some(on),
+                JobResult::Update(r, manual) => {
+                    self.update = match r {
+                        Ok(Some(rel)) => {
+                            if manual {
+                                self.show_update = true;
+                            }
+                            UpdateState::Available(rel)
+                        }
+                        Ok(None) => {
+                            if manual {
+                                self.toast("Flash Health is up to date", None);
+                            }
+                            UpdateState::UpToDate
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.toast(&e, None);
+                            }
+                            UpdateState::Failed(e)
+                        }
+                    };
+                }
+                JobResult::UpdateInstall(r) => match r {
+                    // The setup is running and will replace the files: quit now
+                    // (not to the tray) so nothing is locked.
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => {
+                        self.toast(&e, None);
+                        if let UpdateState::Downloading(rel) = &self.update {
+                            self.update = UpdateState::Available(rel.clone());
+                        }
+                    }
+                },
             }
             ctx.request_repaint();
         }
@@ -608,6 +675,34 @@ impl App {
                     self.commit_settings();
                 }
                 Action::ShowAbout(b) => self.show_about = b,
+                Action::CheckUpdates => {
+                    if !matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_)) {
+                        self.update = UpdateState::Checking;
+                        let tx = self.jobs_tx.clone();
+                        let c = ctx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(JobResult::Update(update::check(), true));
+                            c.request_repaint();
+                        });
+                    }
+                }
+                Action::ShowUpdate(b) => self.show_update = b,
+                Action::InstallUpdate => {
+                    if let UpdateState::Available(rel) = self.update.clone() {
+                        if rel.setup_url.is_some() {
+                            self.update = UpdateState::Downloading(rel.clone());
+                            let tx = self.jobs_tx.clone();
+                            let c = ctx.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(JobResult::UpdateInstall(update::download_and_run(&rel)));
+                                c.request_repaint();
+                            });
+                        } else {
+                            update::open_url(&rel.page);
+                        }
+                    }
+                }
+                Action::OpenUrl(u) => update::open_url(&u),
                 Action::Range(r) => self.range = r,
                 Action::StartTest(kind) => {
                     let Some(i) = self.selected_disk().map(|d| d.index) else {
@@ -782,6 +877,7 @@ impl eframe::App for App {
         let view_data = self.prepare_view();
         self.central(ctx, &pal, &mut actions, &mut s_edit, &view_data);
         self.about_window(ctx, &pal, &mut actions);
+        self.update_window(ctx, &pal, &mut actions);
         self.draw_toast(ctx, &pal, &mut actions);
 
         if s_edit != old_settings {
@@ -1266,7 +1362,15 @@ impl App {
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(RichText::new("Flash Health").font(theme::bold(19.0)).color(p.text));
-                        ui.label(RichText::new("Drive health monitor").size(12.0).color(p.side_dim));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                                    .size(12.0)
+                                    .color(p.side_dim),
+                            );
+                            self.update_pill(ui, p, acts);
+                        });
                     });
                 });
                 ui.add_space(14.0);
@@ -2905,31 +3009,215 @@ impl App {
                             egui::vec2(44.0, 44.0),
                         )));
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!("Flash Health {}", env!("CARGO_PKG_VERSION")))
-                                    .font(theme::bold(14.0))
-                                    .color(p.text),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "S.M.A.R.T. interpretation based on CrystalDiskInfo by hiyohiyo (MIT License).",
+                            ui.set_max_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Flash Health {}", env!("CARGO_PKG_VERSION")))
+                                        .font(theme::bold(14.0))
+                                        .color(p.text),
+                                );
+                                self.update_pill(ui, p, acts);
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "S.M.A.R.T. interpretation based on CrystalDiskInfo by hiyohiyo (MIT License).",
+                                    )
+                                    .size(12.0)
+                                    .color(p.text_dim),
                                 )
-                                .size(12.0)
-                                .color(p.text_dim),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "Command line: FlashHealth.exe /report <file> [/format html|pdf|csv|txt]",
-                                )
-                                .size(12.0)
-                                .color(p.text_dim),
+                                .wrap(),
                             );
                         });
                     });
+                    ui.add_space(8.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Check for updates on launch",
+                        "Looks for a newer release on GitHub each time Flash Health starts",
+                        false,
+                        |ui| {
+                            toggle(ui, p, &mut s.check_updates, true);
+                        },
+                    );
+                    let status = match &self.update {
+                        UpdateState::Idle => "Not checked yet".to_string(),
+                        UpdateState::Checking => "Checking GitHub…".to_string(),
+                        UpdateState::UpToDate => "You have the latest version".to_string(),
+                        UpdateState::Available(r) => format!("Version {} is available", r.version),
+                        UpdateState::Downloading(r) => format!("Downloading version {}…", r.version),
+                        UpdateState::Failed(e) => e.clone(),
+                    };
+                    setting_row(ui, p, "Updates", &status, false, |ui| {
+                        let busy = matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_));
+                        if let UpdateState::Available(_) = self.update {
+                            if primary_button(ui, p, "Update").clicked() {
+                                acts.push(Action::ShowUpdate(true));
+                            }
+                        } else if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(RichText::new("Check now").size(13.0).color(p.text))
+                                    .fill(p.card)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(egui::vec2(96.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            acts.push(Action::CheckUpdates);
+                        }
+                    });
+                    setting_row(ui, p, "Releases", "Every version and its notes on GitHub", false, |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Open on GitHub ↗").size(13.0).color(p.accent))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            acts.push(Action::OpenUrl(update::releases_url()));
+                        }
+                    });
+                    setting_row(
+                        ui,
+                        p,
+                        "Command line",
+                        "FlashHealth.exe /report <file> [/format txt|html|pdf|csv|history] [/drive <n>]",
+                        false,
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Copy").size(13.0).color(p.accent)).frame(false),
+                                )
+                                .on_hover_text("Copy the example command")
+                                .clicked()
+                            {
+                                ui.ctx().output_mut(|o| {
+                                    o.copied_text = "FlashHealth.exe /report \"%USERPROFILE%\\Documents\\Flash Health report.html\"".into()
+                                });
+                            }
+                        },
+                    );
                 });
             }
         });
         ui.add_space(8.0);
+    }
+
+    /// Small "1.1.3 available" pill shown next to the version number.
+    fn update_pill(&self, ui: &mut Ui, p: &Palette, acts: &mut Vec<Action>) {
+        let text = match &self.update {
+            UpdateState::Available(r) => format!("↑ {} available", r.version),
+            UpdateState::Downloading(_) => "Downloading…".to_string(),
+            _ => return,
+        };
+        let resp = pill(ui, &text, Color32::WHITE, p.accent, 11.0);
+        let resp = ui
+            .interact(resp.rect, ui.id().with("update-pill"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("A newer version of Flash Health is on GitHub");
+        if resp.clicked() {
+            acts.push(Action::ShowUpdate(true));
+        }
+    }
+
+    fn update_window(&self, ctx: &egui::Context, p: &Palette, acts: &mut Vec<Action>) {
+        if !self.show_update {
+            return;
+        }
+        let rel = match &self.update {
+            UpdateState::Available(r) | UpdateState::Downloading(r) => r.clone(),
+            _ => return,
+        };
+        let downloading = matches!(self.update, UpdateState::Downloading(_));
+        egui::Window::new("Update")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(400.0)
+            .frame(card_frame(p).inner_margin(egui::Margin::same(24.0)))
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        self.logo.id(),
+                        egui::vec2(48.0, 48.0),
+                    )));
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Update available").font(theme::bold(20.0)).color(p.text));
+                        ui.label(
+                            RichText::new(format!(
+                                "Version {}  →  {}",
+                                env!("CARGO_PKG_VERSION"),
+                                rel.version
+                            ))
+                            .size(13.0)
+                            .color(p.text_dim),
+                        );
+                    });
+                });
+                ui.add_space(12.0);
+                let body = if rel.setup_url.is_some() {
+                    "Flash Health will download the new setup, close, and update itself. Your settings and history are kept."
+                } else {
+                    "This release has no installer attached. Open the release page to download it."
+                };
+                ui.add(egui::Label::new(RichText::new(body).size(13.0).color(p.text)).wrap());
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let label = if downloading {
+                        "Downloading…"
+                    } else if rel.setup_url.is_some() {
+                        "Download and install"
+                    } else {
+                        "Open release page"
+                    };
+                    if ui
+                        .add_enabled(
+                            !downloading,
+                            egui::Button::new(RichText::new(label).size(13.5).color(Color32::WHITE).strong())
+                                .fill(p.accent)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(9.0))
+                                .min_size(egui::vec2(34.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        acts.push(Action::InstallUpdate);
+                    }
+                    if downloading {
+                        ui.spinner();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !downloading,
+                                egui::Button::new(RichText::new("Later").size(13.5).color(p.text))
+                                    .fill(p.card)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .rounding(Rounding::same(9.0))
+                                    .min_size(egui::vec2(34.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            acts.push(Action::ShowUpdate(false));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("What's new ↗").size(13.0).color(p.accent))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            acts.push(Action::OpenUrl(rel.page.clone()));
+                        }
+                    });
+                });
+            });
     }
 
     fn about_window(&self, ctx: &egui::Context, p: &Palette, acts: &mut Vec<Action>) {
@@ -2955,6 +3243,10 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(RichText::new("Flash Health").font(theme::bold(24.0)).color(p.text));
                     ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(p.text_dim));
+                    if matches!(self.update, UpdateState::Available(_) | UpdateState::Downloading(_)) {
+                        ui.add_space(4.0);
+                        self.update_pill(ui, p, acts);
+                    }
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new(

@@ -50,6 +50,9 @@ pub struct Settings {
     /// Keep history for this many days (0 = forever).
     pub history_days: u32,
 
+    /// Look for a newer release on GitHub when the app starts.
+    pub check_updates: bool,
+
     /// Keyed by `Disk::key()`.
     pub overrides: BTreeMap<String, DriveOverride>,
 }
@@ -73,6 +76,7 @@ impl Default for Settings {
             notify_test: true,
             notify_sound: false,
             history_days: 365,
+            check_updates: true,
             overrides: BTreeMap::new(),
         }
     }
@@ -126,6 +130,7 @@ impl Settings {
                 "notify_test" => self.notify_test = on,
                 "notify_sound" => self.notify_sound = on,
                 "history_days" => self.history_days = v.parse().unwrap_or(365),
+                "check_updates" => self.check_updates = on,
                 "drive" => {
                     // drive=<key>\t<warn>\t<crit>\t<sectors>\t<ignore>
                     let p: Vec<&str> = v.split('\t').collect();
@@ -156,7 +161,7 @@ impl Settings {
             "theme={}\ncelsius={}\nrefresh_mins={}\nshow_serial={}\nui_scale={:.2}\n\
              start_with_windows={}\ntray={}\nclose_to_tray={}\nstart_minimized={}\n\
              notify={}\nnotify_health={}\nnotify_temp={}\nnotify_count={}\nnotify_test={}\nnotify_sound={}\n\
-             history_days={}\n",
+             history_days={}\ncheck_updates={}\n",
             theme,
             b(self.celsius),
             self.refresh_mins,
@@ -172,7 +177,8 @@ impl Settings {
             b(self.notify_count),
             b(self.notify_test),
             b(self.notify_sound),
-            self.history_days
+            self.history_days,
+            b(self.check_updates)
         );
         let o = |v: Option<String>| v.unwrap_or_default();
         for (k, d) in &self.overrides {
@@ -236,6 +242,7 @@ mod tests {
         s.ui_scale = 1.25;
         s.notify_sound = true;
         s.history_days = 30;
+        s.check_updates = false;
         s.overrides.insert(
             "WDC WD40|WD-123".into(),
             DriveOverride {
@@ -251,6 +258,7 @@ mod tests {
         assert!((t.ui_scale - 1.25).abs() < 0.001);
         assert!(t.notify_sound);
         assert_eq!(t.history_days, 30);
+        assert!(!t.check_updates);
         assert_eq!(t.override_for("WDC WD40|WD-123").temp_warn, Some(48));
         assert_eq!(t.override_for("WDC WD40|WD-123").sector_caution, Some(5));
         assert!(t.override_for("WDC WD40|WD-123").ignore);
