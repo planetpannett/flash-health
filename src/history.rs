@@ -52,7 +52,7 @@ fn opt<T: ToString>(v: &Option<T>) -> String {
     v.as_ref().map(|x| x.to_string()).unwrap_or_default()
 }
 
-fn health_char(h: Health) -> char {
+pub fn health_char(h: Health) -> char {
     match h {
         Health::Good => 'G',
         Health::Caution => 'C',
@@ -61,7 +61,7 @@ fn health_char(h: Health) -> char {
     }
 }
 
-fn health_from(c: &str) -> Health {
+pub fn health_from(c: &str) -> Health {
     match c.trim() {
         "G" => Health::Good,
         "C" => Health::Caution,
@@ -169,7 +169,11 @@ pub fn prune(dir: &Path, keep_days: u32, now: i64) {
                 out.push_str(l);
                 out.push('\n');
             }
-            let _ = std::fs::write(&path, out);
+            // A new file, then swapped in, so a crash can't lose the drive's history.
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, out).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 }

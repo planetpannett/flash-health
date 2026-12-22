@@ -802,16 +802,21 @@ pub fn run_powershell(script: &str, timeout_secs: u64) -> String {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
-        let Ok(child) = child else { return String::new() };
+        let Ok(mut child) = child else { return String::new() };
+        let Some(mut stdout) = child.stdout.take() else { return String::new() };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let out = child.wait_with_output();
+            let mut out = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
             let _ = tx.send(out);
         });
-        match rx.recv_timeout(std::time::Duration::from_secs(timeout_secs)) {
-            Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
-            _ => String::new(),
+        let out = rx.recv_timeout(std::time::Duration::from_secs(timeout_secs));
+        if out.is_err() {
+            // Out of time: end it, or stuck ones would pile up scan after scan.
+            let _ = child.kill();
         }
+        let _ = child.wait();
+        String::from_utf8_lossy(&out.unwrap_or_default()).into_owned()
     }
     #[cfg(not(windows))]
     {

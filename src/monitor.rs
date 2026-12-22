@@ -74,10 +74,56 @@ pub fn tray_summary(disks: &[Disk]) -> (Health, String) {
     (worst, tip)
 }
 
-/// What changed between two scans of the same drive that deserves a
-/// notification. Returns (kind, title, body).
+/// What the user has last been told about a drive. Kept on disk, so a drive that gets worse while
+/// Flash Health is closed is still noticed at the next start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Told {
+    pub health: Health,
+    pub warnings: u64,
+}
+
+impl Told {
+    pub fn of(d: &Disk) -> Told {
+        Told { health: d.health, warnings: d.warning_count() }
+    }
+}
+
+fn told_file(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("told.txt")
+}
+
+/// One drive per line: health, warning count, drive.
+fn load_told(dir: &std::path::Path) -> HashMap<String, Told> {
+    let text = std::fs::read_to_string(told_file(dir)).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let mut p = l.splitn(3, '\t');
+            let health = history::health_from(p.next()?);
+            let warnings = p.next()?.parse().ok()?;
+            Some((p.next()?.to_string(), Told { health, warnings }))
+        })
+        .collect()
+}
+
+fn save_told(dir: &std::path::Path, told: &HashMap<String, Told>) {
+    let mut lines: Vec<String> = told
+        .iter()
+        .filter(|(k, _)| !k.contains(['\n', '\r']))
+        .map(|(k, t)| format!("{}\t{}\t{}\n", history::health_char(t.health), t.warnings, k))
+        .collect();
+    lines.sort();
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join("told.tmp");
+    if std::fs::write(&tmp, lines.concat()).is_ok() {
+        let _ = std::fs::rename(&tmp, told_file(dir));
+    }
+}
+
+/// What deserves a notification, given what the user was last told about this drive (None = never
+/// seen before) and its temperature at the last scan. Returns (kind, title, body).
 pub fn notifications_for(
-    prev: Option<&Disk>,
+    told: Option<Told>,
+    last_temp: Option<i32>,
     d: &Disk,
     celsius: bool,
     temp_cooldown_over: bool,
@@ -87,42 +133,43 @@ pub fn notifications_for(
         return out;
     }
     let name = &d.model;
-    if let Some(p) = prev {
-        let worse = d.health > p.health && matches!(d.health, Health::Caution | Health::Bad);
-        if worse {
-            let body = if d.health == Health::Bad {
-                "Failure is likely. Back up your data now.".to_string()
-            } else if d.warning_count() > p.warning_count() {
+    let before = told.unwrap_or(Told { health: Health::Good, warnings: 0 });
+    if d.health > before.health && matches!(d.health, Health::Caution | Health::Bad) {
+        let body = if d.health == Health::Bad {
+            "Failure is likely. Back up your data now.".to_string()
+        } else if d.warning_count() > before.warnings {
+            if told.is_some() {
                 format!(
                     "Warning sectors went up from {} to {}. Back up your data.",
-                    p.warning_count(),
+                    before.warnings,
                     d.warning_count()
                 )
-            } else if let Some(l) = d.life_percent.filter(|l| *l <= disk::LIFE_CAUTION) {
-                format!("Only {}% life left. Plan to replace this drive.", l)
             } else {
-                "S.M.A.R.T. reported a problem. Back up your data.".to_string()
-            };
-            out.push((
-                NotifyKind::Health,
-                format!("{} is now {}", name, d.health.label()),
-                body,
-            ));
-        } else if d.warning_count() > p.warning_count() {
-            out.push((
-                NotifyKind::Count,
-                format!("{}: warning count went up", name),
-                format!(
-                    "Reallocated / pending sectors (or media errors) went from {} to {}.",
-                    p.warning_count(),
-                    d.warning_count()
-                ),
-            ));
-        }
+                format!("It has {} warning sectors. Back up your data.", d.warning_count())
+            }
+        } else if let Some(l) = d.life_percent.filter(|l| *l <= disk::LIFE_CAUTION) {
+            format!("Only {}% life left. Plan to replace this drive.", l)
+        } else {
+            "S.M.A.R.T. reported a problem. Back up your data.".to_string()
+        };
+        out.push((
+            NotifyKind::Health,
+            format!("{} is {}{}", name, if told.is_some() { "now " } else { "" }, d.health.label()),
+            body,
+        ));
+    } else if told.is_some() && d.warning_count() > before.warnings {
+        out.push((
+            NotifyKind::Count,
+            format!("{}: warning count went up", name),
+            format!(
+                "Reallocated / pending sectors (or media errors) went from {} to {}.",
+                before.warnings,
+                d.warning_count()
+            ),
+        ));
     }
     if let Some(t) = d.temperature_c {
-        let was_below = prev
-            .and_then(|p| p.temperature_c)
+        let was_below = last_temp
             .map(|pt| pt < d.temp_warn_c)
             .unwrap_or(true);
         if t >= d.temp_warn_c && (was_below || temp_cooldown_over) {
@@ -169,7 +216,9 @@ impl Monitor {
         let sh = shared.clone();
         let status_thread = status.clone();
         std::thread::spawn(move || {
-            let mut prev: HashMap<String, Disk> = HashMap::new();
+            let told_dir = history::default_dir().and_then(|d| d.parent().map(|p| p.to_path_buf())).filter(|_| !demo);
+            let mut told: HashMap<String, Told> = told_dir.as_deref().map(load_told).unwrap_or_default();
+            let mut last_temp: HashMap<String, i32> = HashMap::new();
             let mut last_temp_note: HashMap<String, i64> = HashMap::new();
             let mut last_logged: HashMap<String, i64> = HashMap::new();
             let mut last_prune: i64 = 0;
@@ -229,19 +278,39 @@ impl Monitor {
                 // Notifications.
                 let paused = sh.lock().map(|x| x.paused_until > now).unwrap_or(false);
                 let mut notes: Vec<(String, String)> = Vec::new();
+                let before = told.clone();
                 for d in &disks {
                     let k = d.key();
-                    let cooldown_over = now - last_temp_note.get(&k).copied().unwrap_or(0) > 3600;
-                    for (kind, title, body) in notifications_for(prev.get(&k), d, s.celsius, cooldown_over) {
-                        if kind == NotifyKind::Temp {
-                            if !cooldown_over {
-                                continue;
+                    // While notifications are paused nothing counts as told, so whatever is still
+                    // true when the pause ends is shown then. The demo's drives aren't real.
+                    if !paused && !demo {
+                        let cooldown_over = now - last_temp_note.get(&k).copied().unwrap_or(0) > 3600;
+                        for (kind, title, body) in
+                            notifications_for(told.get(&k).copied(), last_temp.get(&k).copied(), d, s.celsius, cooldown_over)
+                        {
+                            if kind == NotifyKind::Temp {
+                                if !cooldown_over {
+                                    continue;
+                                }
+                                last_temp_note.insert(k.clone(), now);
                             }
-                            last_temp_note.insert(k.clone(), now);
+                            if s.wants(kind) {
+                                notes.push((title, body));
+                            }
                         }
-                        if s.wants(kind) {
-                            notes.push((title, body));
+                        // A scan that couldn't read the drive's health says nothing about it.
+                        if !d.ignored && d.health != Health::Unknown {
+                            told.insert(k.clone(), Told::of(d));
                         }
+                    }
+                    match d.temperature_c {
+                        Some(t) if !paused => last_temp.insert(k, t),
+                        _ => None,
+                    };
+                }
+                if told != before {
+                    if let Some(dir) = &told_dir {
+                        save_told(dir, &told);
                     }
                 }
 
@@ -253,7 +322,8 @@ impl Monitor {
                     #[cfg(windows)]
                     {
                         let st = disk::windows::self_test_status(index);
-                        if st.running.is_some() {
+                        if st.running.is_some() || paused {
+                            // (finished during a pause: said once the pause is over)
                             still_running.push((index, model, kind));
                         } else if s.wants(NotifyKind::Test) {
                             let result = st
@@ -283,7 +353,6 @@ impl Monitor {
                     st(worst, tip, paused);
                 }
 
-                prev = disks.iter().map(|d| (d.key(), d.clone())).collect();
                 if let Ok(mut x) = sh.lock() {
                     x.disks = disks;
                     x.version += 1;
@@ -323,6 +392,9 @@ impl Monitor {
             let (worst, tip) = tray_summary(&disks);
             st(worst, tip, paused);
         }
+        if !paused {
+            self.refresh(); // anything that came up during the pause is shown now
+        }
         paused
     }
 
@@ -344,20 +416,43 @@ mod tests {
         let mut good = disks[2].clone(); // WD (Caution in demo)
         good.health = Health::Good;
         let caution = disks[2].clone();
-        let n = notifications_for(Some(&good), &caution, true, false);
-        assert!(n.iter().any(|x| x.0 == NotifyKind::Health));
+        let kinds = |told, last_temp, d: &Disk, over| -> Vec<NotifyKind> {
+            notifications_for(told, last_temp, d, true, over).into_iter().map(|n| n.0).collect()
+        };
+        assert!(kinds(Some(Told::of(&good)), None, &caution, false).contains(&NotifyKind::Health));
+        // Said once, not at every scan or start
+        assert!(!kinds(Some(Told::of(&caution)), None, &caution, false).contains(&NotifyKind::Health));
+        // Already failing the first time it's seen
+        assert!(kinds(None, None, &caution, false).contains(&NotifyKind::Health));
+        assert!(!kinds(None, None, &good, false).contains(&NotifyKind::Health));
+        // More bad sectors since the last time
+        let mut told = Told::of(&caution);
+        assert!(told.warnings > 0);
+        told.warnings -= 1;
+        assert!(kinds(Some(told), None, &caution, false).contains(&NotifyKind::Count));
 
         let mut hot = disks[0].clone();
         hot.temperature_c = Some(hot.temp_warn_c + 1);
-        let n = notifications_for(Some(&disks[0]), &hot, true, false);
-        assert!(n.iter().any(|x| x.0 == NotifyKind::Temp));
+        assert!(kinds(Some(Told::of(&hot)), disks[0].temperature_c, &hot, false).contains(&NotifyKind::Temp));
 
         let mut ign = caution.clone();
         ign.ignored = true;
-        assert!(notifications_for(Some(&good), &ign, true, true).is_empty());
+        assert!(kinds(Some(Told::of(&good)), None, &ign, true).is_empty());
 
         let (worst, tip) = tray_summary(&disks);
         assert_eq!(worst, Health::Caution);
         assert!(tip.contains("1 drive"));
+    }
+
+    #[test]
+    fn what_was_told_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("flash-health-told-{}", std::process::id()));
+        let mut told = HashMap::new();
+        told.insert("WD Red\tS/N 1".to_string(), Told { health: Health::Caution, warnings: 8 });
+        told.insert("Samsung 990".to_string(), Told { health: Health::Good, warnings: 0 });
+        save_told(&dir, &told);
+        assert_eq!(load_told(&dir), told);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_told(&dir).is_empty());
     }
 }

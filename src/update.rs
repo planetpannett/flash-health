@@ -17,6 +17,18 @@ pub struct Release {
     /// Direct download of FlashHealth-Setup-x.y.z.exe, if the release has one.
     pub setup_url: Option<String>,
     pub setup_name: Option<String>,
+    /// SHA-256 GitHub lists for the setup (lower-case hex; empty if there isn't one).
+    pub sha256: String,
+}
+
+/// "sha256:AB12…" as GitHub lists it -> "ab12…"; empty if it isn't one.
+fn checksum(digest: &str) -> String {
+    digest
+        .trim()
+        .strip_prefix("sha256:")
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 /// "v1.2.10" -> [1, 2, 10]
@@ -43,6 +55,7 @@ fn parse(out: &str) -> Option<Release> {
     let mut page = None;
     let mut setup_url = None;
     let mut setup_name = None;
+    let mut sha256 = String::new();
     for line in out.lines() {
         let Some((k, v)) = line.trim().split_once('=') else { continue };
         let v = v.trim().to_string();
@@ -53,11 +66,13 @@ fn parse(out: &str) -> Option<Release> {
             "tag" => version = Some(v.trim_start_matches(['v', 'V']).to_string()),
             "page" => page = Some(v),
             "asset" => {
-                // name|url — first asset whose name ends with Setup-*.exe
+                // name|url|sha256:… — first asset whose name ends with Setup-*.exe
                 if setup_url.is_none() {
-                    if let Some((n, u)) = v.split_once('|') {
+                    let mut p = v.split('|');
+                    if let (Some(n), Some(u)) = (p.next(), p.next()) {
                         setup_name = Some(n.to_string());
                         setup_url = Some(u.to_string());
+                        sha256 = checksum(p.next().unwrap_or(""));
                     }
                 }
             }
@@ -69,6 +84,7 @@ fn parse(out: &str) -> Option<Release> {
         page: page.unwrap_or_else(releases_url),
         setup_url,
         setup_name,
+        sha256,
     })
 }
 
@@ -83,7 +99,7 @@ pub fn check() -> Result<Option<Release>, String> {
                $r = Invoke-RestMethod -UseBasicParsing -TimeoutSec 15 -Headers @{{ 'User-Agent' = 'FlashHealth'; 'Accept' = 'application/vnd.github+json' }} -Uri 'https://api.github.com/repos/{repo}/releases/latest'\n\
                \"tag=$($r.tag_name)\"\n\
                \"page=$($r.html_url)\"\n\
-               foreach ($a in $r.assets) {{ if ($a.name -like '*Setup*.exe') {{ \"asset=$($a.name)|$($a.browser_download_url)\" }} }}\n\
+               foreach ($a in $r.assets) {{ if ($a.name -like '*Setup*.exe') {{ \"asset=$($a.name)|$($a.browser_download_url)|$($a.digest)\" }} }}\n\
              }} catch {{ \"error=$($_.Exception.Message)\" }}",
             repo = REPO
         );
@@ -114,6 +130,9 @@ pub fn check() -> Result<Option<Release>, String> {
 /// Flash Health itself before replacing the files.
 pub fn download_and_run(rel: &Release) -> Result<(), String> {
     let url = rel.setup_url.clone().ok_or("This release has no setup .exe to download")?;
+    if rel.sha256.is_empty() {
+        return Err("GitHub hasn't listed a checksum for this download yet. Try again later".into());
+    }
     let name = rel
         .setup_name
         .clone()
@@ -124,7 +143,7 @@ pub fn download_and_run(rel: &Release) -> Result<(), String> {
         let script = format!(
             "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n\
              $ProgressPreference = 'SilentlyContinue'\n\
-             try {{ Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Headers @{{ 'User-Agent' = 'FlashHealth' }} -Uri '{}' -OutFile '{}'; 'ok' }} catch {{ \"error=$($_.Exception.Message)\" }}",
+             try {{ Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Headers @{{ 'User-Agent' = 'FlashHealth' }} -Uri '{0}' -OutFile '{1}'; \"sum=$((Get-FileHash -Algorithm SHA256 -LiteralPath '{1}').Hash)\"; 'ok' }} catch {{ \"error=$($_.Exception.Message)\" }}",
             url.replace('\'', "''"),
             dest.display().to_string().replace('\'', "''")
         );
@@ -137,6 +156,12 @@ pub fn download_and_run(rel: &Release) -> Result<(), String> {
                 .trim()
                 .to_string();
             return Err(format!("Download failed: {}", msg));
+        }
+        // Exactly the file that was released, not a damaged or swapped one.
+        let sum = out.lines().find_map(|l| l.trim().strip_prefix("sum=")).unwrap_or("");
+        if !sum.trim().eq_ignore_ascii_case(&rel.sha256) {
+            let _ = std::fs::remove_file(&dest);
+            return Err("The download doesn't match the released file, so it was thrown away. Try again".into());
         }
         std::process::Command::new(&dest)
             .spawn()
@@ -185,6 +210,10 @@ mod tests {
         .unwrap();
         assert_eq!(r.version, "1.2.0");
         assert_eq!(r.setup_name.as_deref(), Some("FlashHealth-Setup-1.2.0.exe"));
+        assert_eq!(r.sha256, "");
         assert!(parse("page=x").is_none());
+        let h = "AB".repeat(32);
+        let r = parse(&format!("tag=v1.2.0\nasset=a-Setup.exe|https://x/a-Setup.exe|sha256:{h}\n")).unwrap();
+        assert_eq!((r.setup_url.as_deref(), r.sha256), (Some("https://x/a-Setup.exe"), h.to_lowercase()));
     }
 }
