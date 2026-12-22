@@ -101,6 +101,7 @@ extern "system" {
     fn CreateIcon(inst: *mut c_void, w: i32, h: i32, planes: u8, bpp: u8, and: *const u8, xor: *const u8) -> HICON;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
     fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
+    fn DestroyIcon(icon: HICON) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -164,6 +165,13 @@ pub enum TrayCmd {
         body: String,
         sound: bool,
     },
+    /// A temperature to draw on the icon instead of the drive dot (value in
+    /// the user's unit, level 0 normal / 1 warning / 2 critical), and a CPU /
+    /// GPU line for the tooltip.
+    SetSensor {
+        value: Option<(i32, u8)>,
+        tip: String,
+    },
 }
 
 #[derive(Clone)]
@@ -196,6 +204,9 @@ struct State {
     paused: bool,
     icons: [HICON; 4],
     plain_icon: HICON,
+    sensor_value: Option<(i32, u8)>,
+    sensor_icon: HICON,
+    sensor_tip: String,
 }
 
 thread_local! {
@@ -247,6 +258,87 @@ fn make_icon(dot: Option<(u8, u8, u8)>) -> HICON {
     unsafe { CreateIcon(null_mut(), size as i32, size as i32, 1, 32, and.as_ptr(), bgra.as_ptr()) }
 }
 
+/// 3x5 digits, one row per byte (bit 2 = left column).
+const DIGITS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b011, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b010, 0b010, 0b010],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+
+/// A 32x32 icon showing a temperature as large digits on a dark tile:
+/// white when normal, yellow at the warning limit, red at critical.
+fn make_temp_icon(value: i32, level: u8) -> HICON {
+    let size = 32usize;
+    let mut px = vec![0u8; size * size * 4];
+    // Rounded dark tile.
+    let r = 6.0f32;
+    for y in 0..size {
+        for x in 0..size {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let cx = fx.clamp(r, size as f32 - r);
+            let cy = fy.clamp(r, size as f32 - r);
+            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let a = (r + 0.5 - d).clamp(0.0, 1.0);
+            let i = (y * size + x) * 4;
+            px[i] = 0x14;
+            px[i + 1] = 0x1A;
+            px[i + 2] = 0x26;
+            px[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    let (cr, cg, cb) = match level {
+        2 => (0xF8, 0x71, 0x71),
+        1 => (0xFB, 0xBF, 0x24),
+        _ => (0xFF, 0xFF, 0xFF),
+    };
+    let text = value.clamp(-99, 999).abs().to_string();
+    let n = text.len();
+    // Digit cell size: 4x4 pixels for two digits, 3x3 for three.
+    let scale = if n <= 2 { 4 } else { 3 };
+    let gap = if n <= 2 { 2 } else { 1 };
+    let w = n * 3 * scale + (n - 1) * gap;
+    let h = 5 * scale;
+    let x0 = (size - w) / 2;
+    let y0 = (size - h) / 2;
+    for (k, ch) in text.bytes().enumerate() {
+        let g = DIGITS[(ch - b'0') as usize];
+        let gx = x0 + k * (3 * scale + gap);
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (0b100 >> col) == 0 {
+                    continue;
+                }
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let x = gx + col * scale + dx;
+                        let y = y0 + row * scale + dy;
+                        if x < size && y < size {
+                            let i = (y * size + x) * 4;
+                            px[i] = cr;
+                            px[i + 1] = cg;
+                            px[i + 2] = cb;
+                            px[i + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut bgra = Vec::with_capacity(px.len());
+    for c in px.chunks(4) {
+        bgra.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
+    }
+    let and = vec![0u8; size * size / 8];
+    unsafe { CreateIcon(null_mut(), size as i32, size as i32, 1, 32, and.as_ptr(), bgra.as_ptr()) }
+}
+
 fn icon_index(h: Health) -> usize {
     match h {
         Health::Good => 0,
@@ -289,8 +381,16 @@ fn apply_icon(s: &mut State) {
     }
     let mut nid = base_nid(s);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid.hIcon = s.icons[icon_index(s.health)];
-    copy_into(&mut nid.szTip, &s.tip);
+    nid.hIcon = if s.sensor_icon.is_null() {
+        s.icons[icon_index(s.health)]
+    } else {
+        s.sensor_icon
+    };
+    if s.sensor_tip.is_empty() {
+        copy_into(&mut nid.szTip, &s.tip);
+    } else {
+        copy_into(&mut nid.szTip, &format!("{}\n{}", s.tip, s.sensor_tip));
+    }
     let ok = unsafe { Shell_NotifyIconW(if s.added { NIM_MODIFY } else { NIM_ADD }, &mut nid) };
     if ok != 0 {
         s.added = true;
@@ -383,6 +483,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
                         }
                     }
                     TrayCmd::Notify { title, body, sound } => notify(s, &title, &body, sound),
+                    TrayCmd::SetSensor { value, tip } => {
+                        if value != s.sensor_value {
+                            let old = s.sensor_icon;
+                            s.sensor_icon = match value {
+                                Some((v, lv)) => make_temp_icon(v, lv),
+                                None => null_mut(),
+                            };
+                            s.sensor_value = value;
+                            if s.visible {
+                                apply_icon(s);
+                            }
+                            if !old.is_null() {
+                                unsafe {
+                                    DestroyIcon(old);
+                                }
+                            }
+                        }
+                        if tip != s.sensor_tip {
+                            s.sensor_tip = tip;
+                            if s.visible {
+                                apply_icon(s);
+                            }
+                        }
+                    }
                 }
             }
             return true;
@@ -505,6 +629,9 @@ pub fn start(on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>) -> Option<TrayHandl
                 paused: false,
                 icons,
                 plain_icon: icons[3],
+                sensor_value: None,
+                sensor_icon: null_mut(),
+                sensor_tip: String::new(),
             });
         });
         let _ = tx.send(hwnd as isize);

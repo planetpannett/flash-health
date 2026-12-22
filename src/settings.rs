@@ -53,6 +53,23 @@ pub struct Settings {
     /// Look for a newer release on GitHub when the app starts.
     pub check_updates: bool,
 
+    /// System page: CPU / graphics card / memory / network sensors.
+    pub sensors_page: bool,
+    pub sensor_cpu: bool,
+    pub sensor_gpu: bool,
+    /// Seconds between readings while the System page is open.
+    pub sensor_rate_s: u32,
+    pub cpu_warn: i32,
+    pub cpu_crit: i32,
+    pub gpu_warn: i32,
+    pub gpu_crit: i32,
+    /// Tray icon shows: 0 = worst drive, 1 = CPU temperature, 2 = GPU temperature.
+    pub tray_shows: u8,
+    pub alert_cpu: bool,
+    pub alert_gpu: bool,
+    /// Write every reading to Documents\Flash Health\Sensor logs.
+    pub sensor_log: bool,
+
     /// Keyed by `Disk::key()`.
     pub overrides: BTreeMap<String, DriveOverride>,
 }
@@ -77,6 +94,18 @@ impl Default for Settings {
             notify_sound: false,
             history_days: 365,
             check_updates: true,
+            sensors_page: true,
+            sensor_cpu: true,
+            sensor_gpu: true,
+            sensor_rate_s: 2,
+            cpu_warn: 85,
+            cpu_crit: 95,
+            gpu_warn: 83,
+            gpu_crit: 90,
+            tray_shows: 0,
+            alert_cpu: true,
+            alert_gpu: true,
+            sensor_log: false,
             overrides: BTreeMap::new(),
         }
     }
@@ -131,6 +160,18 @@ impl Settings {
                 "notify_sound" => self.notify_sound = on,
                 "history_days" => self.history_days = v.parse().unwrap_or(365),
                 "check_updates" => self.check_updates = on,
+                "sensors_page" => self.sensors_page = on,
+                "sensor_cpu" => self.sensor_cpu = on,
+                "sensor_gpu" => self.sensor_gpu = on,
+                "sensor_rate_s" => self.sensor_rate_s = v.parse::<u32>().unwrap_or(2).clamp(1, 10),
+                "cpu_warn" => self.cpu_warn = v.parse::<i32>().unwrap_or(85).clamp(40, 115),
+                "cpu_crit" => self.cpu_crit = v.parse::<i32>().unwrap_or(95).clamp(40, 120),
+                "gpu_warn" => self.gpu_warn = v.parse::<i32>().unwrap_or(83).clamp(40, 115),
+                "gpu_crit" => self.gpu_crit = v.parse::<i32>().unwrap_or(90).clamp(40, 120),
+                "tray_shows" => self.tray_shows = v.parse::<u8>().unwrap_or(0).min(2),
+                "alert_cpu" => self.alert_cpu = on,
+                "alert_gpu" => self.alert_gpu = on,
+                "sensor_log" => self.sensor_log = on,
                 "drive" => {
                     // drive=<key>\t<warn>\t<crit>\t<sectors>\t<ignore>
                     let p: Vec<&str> = v.split('\t').collect();
@@ -180,6 +221,21 @@ impl Settings {
             self.history_days,
             b(self.check_updates)
         );
+        t.push_str(&format!(
+            "sensors_page={}\nsensor_cpu={}\nsensor_gpu={}\nsensor_rate_s={}\ncpu_warn={}\ncpu_crit={}\ngpu_warn={}\ngpu_crit={}\ntray_shows={}\nalert_cpu={}\nalert_gpu={}\nsensor_log={}\n",
+            b(self.sensors_page),
+            b(self.sensor_cpu),
+            b(self.sensor_gpu),
+            self.sensor_rate_s,
+            self.cpu_warn,
+            self.cpu_crit,
+            self.gpu_warn,
+            self.gpu_crit,
+            self.tray_shows,
+            b(self.alert_cpu),
+            b(self.alert_gpu),
+            b(self.sensor_log)
+        ));
         let o = |v: Option<String>| v.unwrap_or_default();
         for (k, d) in &self.overrides {
             if d.is_default() {
@@ -243,6 +299,9 @@ mod tests {
         s.notify_sound = true;
         s.history_days = 30;
         s.check_updates = false;
+        s.tray_shows = 2;
+        s.gpu_warn = 80;
+        s.sensor_log = true;
         s.overrides.insert(
             "WDC WD40|WD-123".into(),
             DriveOverride {
@@ -259,6 +318,9 @@ mod tests {
         assert!(t.notify_sound);
         assert_eq!(t.history_days, 30);
         assert!(!t.check_updates);
+        assert_eq!(t.tray_shows, 2);
+        assert_eq!(t.gpu_warn, 80);
+        assert!(t.sensor_log && t.sensors_page);
         assert_eq!(t.override_for("WDC WD40|WD-123").temp_warn, Some(48));
         assert_eq!(t.override_for("WDC WD40|WD-123").sector_caution, Some(5));
         assert!(t.override_for("WDC WD40|WD-123").ignore);

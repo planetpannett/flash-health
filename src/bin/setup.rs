@@ -331,6 +331,8 @@ struct Options {
     desktop: bool,
     start_menu: bool,
     autostart: bool,
+    /// Install PawnIO, needed for CPU temperatures.
+    driver: bool,
 }
 
 enum Progress {
@@ -339,12 +341,13 @@ enum Progress {
     Failed(String),
 }
 
-const INSTALL_STEPS: [&str; 6] = [
+const INSTALL_STEPS: [&str; 7] = [
     "Closing Flash Health",
     "Removing older versions",
     "Copying files",
     "Creating shortcuts",
     "Registering with Windows",
+    "Installing the sensor driver",
     "Finishing up",
 ];
 
@@ -417,6 +420,12 @@ fn do_install(dir: PathBuf, opts: Options, tx: Sender<Progress>) {
     }
 
     step(5);
+    if opts.driver {
+        // Not fatal: the app offers it again in Settings.
+        run_hidden(&app.to_string_lossy(), &["/install-sensor-driver"]);
+    }
+
+    step(6);
     if opts.autostart {
         run_hidden(&app.to_string_lossy(), &["/autostart", "on"]);
     }
@@ -533,6 +542,7 @@ impl Wizard {
                 desktop: true,
                 start_menu: true,
                 autostart: false,
+                    driver: true,
             },
             launch: true,
             delete_data: false,
@@ -1002,6 +1012,7 @@ impl eframe::App for Wizard {
                     option_row(ui, "Desktop shortcut", "Add Flash Health to the desktop.", &mut self.opts.desktop);
                     option_row(ui, "Start menu shortcut", "Add Flash Health to the Start menu.", &mut self.opts.start_menu);
                     option_row(ui, "Start with Windows", "Runs in the system tray and warns you about drive problems.", &mut self.opts.autostart);
+                    option_row(ui, "Install the sensor driver", "PawnIO, a small signed driver. Needed for CPU temperatures on the System page.", &mut self.opts.driver);
                 }
                 (_, Page::Install) => {
                     let (heading, steps): (&str, &[&str]) = if self.uninstall {
@@ -1138,6 +1149,7 @@ fn main() {
                     desktop: true,
                     start_menu: true,
                     autostart: false,
+                    driver: true,
                 },
                 tx,
             );

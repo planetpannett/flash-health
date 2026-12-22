@@ -21,3 +21,22 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+-------------------------------------------------------------------------------
+
+System sensors (src/sensors/win.rs)
+
+The CPU temperature and power logic is ported from LibreHardwareMonitor
+(IntelCpu.cs, Amd17Cpu.cs and PawnIo.cs), Mozilla Public License 2.0.
+Source: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
+The ported code in src/sensors/win.rs is covered by the MPL-2.0; a copy of
+the licence is at https://mozilla.org/MPL/2.0/.
+
+PawnIO modules (IntelMSR.bin, AMDFamily17.bin) are the signed builds from
+PawnIO.Modules 0.1.6 by namazso, included unchanged, GNU Lesser General
+Public License 2.1 (full text in assets/pawnio/COPYING of the source).
+Source: https://github.com/namazso/PawnIO.Modules
+
+The PawnIO driver installer (PawnIO_setup.exe) by namazso is included
+unchanged and only run when you choose to install the sensor driver.
+Source and licence: https://github.com/namazso/PawnIO

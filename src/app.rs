@@ -12,6 +12,8 @@ use crate::monitor::Monitor;
 use crate::settings::{Settings, ThemeMode};
 use crate::theme::{self, Palette};
 use crate::update::{self, Release};
+
+mod system;
 use eframe::egui::{
     self, Align, Align2, Color32, Layout, Pos2, Rect, Response, RichText, Rounding, Sense, Shape, Stroke, Ui,
 };
@@ -31,6 +33,7 @@ enum View {
     Overview,
     Drive,
     Settings,
+    System,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,6 +70,11 @@ enum Action {
     ShowUpdate(bool),
     InstallUpdate,
     OpenUrl(String),
+    OpenSystem,
+    SysRange(Option<Range>),
+    ResetMinMax,
+    InstallDriver,
+    OpenSensorLogs,
 }
 
 /// Result messages from background jobs.
@@ -79,6 +87,7 @@ enum JobResult {
     /// Result of an update check; the bool is true when the user asked for it.
     Update(Result<Option<Release>, String>, bool),
     UpdateInstall(Result<(), String>),
+    Driver(Result<(), String>),
 }
 
 /// Where the update check has got to.
@@ -103,6 +112,10 @@ pub struct App {
     shared_settings: Arc<Mutex<Settings>>,
     s: Settings,
     monitor: Monitor,
+    sensors: crate::sensors::SensorHub,
+    sys_range: Option<Range>,
+    sys_file: Option<(Instant, Vec<crate::sensors::SysPoint>)>,
+    driver_busy: bool,
     #[cfg(windows)]
     tray: Option<crate::tray::TrayHandle>,
 
@@ -175,12 +188,14 @@ impl App {
         let shared_settings = Arc::new(Mutex::new(s.clone()));
         let ctx = cc.egui_ctx.clone();
         let repaint: crate::monitor::Repaint = Arc::new(move || ctx.request_repaint());
+        let ctx_s = cc.egui_ctx.clone();
+        let repaint_sensors: crate::monitor::Repaint = Arc::new(move || ctx_s.request_repaint());
 
         // Tray + notifications (Windows). The tray needs the monitor for its
         // menu, and the monitor needs the tray to notify: break the cycle with
         // a OnceLock.
         #[cfg(windows)]
-        let (monitor, tray) = {
+        let (monitor, tray, sensors) = {
             use crate::tray::{TrayCmd, TrayEvent};
             let slot: Arc<std::sync::OnceLock<Monitor>> = Arc::new(std::sync::OnceLock::new());
             let slot2 = slot.clone();
@@ -218,12 +233,29 @@ impl App {
             if let Some(t) = &tray {
                 t.send(TrayCmd::SetVisible(s.tray || s.notify));
             }
-            let monitor = Monitor::start(shared_settings.clone(), demo, repaint, notifier, status);
+            let tray_sink: Option<crate::sensors::TraySink> = tray.clone().map(|t| {
+                let f: crate::sensors::TraySink = Arc::new(move |value: Option<(i32, u8)>, tip: String| {
+                    t.send(TrayCmd::SetSensor { value, tip })
+                });
+                f
+            });
+            let monitor = Monitor::start(shared_settings.clone(), demo, repaint, notifier.clone(), status);
             let _ = slot.set(monitor.clone());
-            (monitor, tray)
+            let sensors = crate::sensors::SensorHub::start(
+                shared_settings.clone(),
+                demo,
+                repaint_sensors,
+                notifier,
+                tray_sink,
+                monitor.clone(),
+            );
+            (monitor, tray, sensors)
         };
         #[cfg(not(windows))]
         let monitor = Monitor::start(shared_settings.clone(), demo, repaint, None, None);
+        #[cfg(not(windows))]
+        let sensors =
+            crate::sensors::SensorHub::start(shared_settings.clone(), demo, repaint_sensors, None, None, monitor.clone());
 
         let (jobs_tx, jobs_rx) = channel();
 
@@ -254,6 +286,10 @@ impl App {
             shared_settings,
             s,
             monitor,
+            sensors,
+            sys_range: None,
+            sys_file: None,
+            driver_busy: false,
             #[cfg(windows)]
             tray,
             disks: Vec::new(),
@@ -515,6 +551,16 @@ impl App {
                         }
                     };
                 }
+                JobResult::Driver(r) => {
+                    self.driver_busy = false;
+                    match r {
+                        Ok(()) => {
+                            self.sensors.driver_installed();
+                            self.toast("Sensor driver installed", None);
+                        }
+                        Err(e) => self.toast(&e, None),
+                    }
+                }
                 JobResult::UpdateInstall(r) => match r {
                     // The setup is running and will replace the files: quit now
                     // (not to the tray) so nothing is locked.
@@ -564,6 +610,9 @@ impl App {
         }
         if old.overrides != new.overrides || old.refresh_mins != new.refresh_mins {
             self.monitor.refresh();
+        }
+        if !new.sensors_page && self.view == View::System {
+            self.view = View::Overview;
         }
         if (old.ui_scale - new.ui_scale).abs() > 0.001 {
             ctx.set_zoom_factor(new.ui_scale);
@@ -636,6 +685,35 @@ impl App {
                     self.flash_start = None;
                 }
                 Action::OpenSettings => self.view = View::Settings,
+                Action::OpenSystem => {
+                    self.view = View::System;
+                    self.sensors.ping_fast();
+                }
+                Action::SysRange(r) => {
+                    self.sys_range = r;
+                    self.sys_file = None;
+                }
+                Action::ResetMinMax => {
+                    self.sensors.reset_min_max();
+                    self.toast("Min and max reset", None);
+                }
+                Action::InstallDriver => {
+                    #[cfg(windows)]
+                    if !self.driver_busy {
+                        self.driver_busy = true;
+                        let tx = self.jobs_tx.clone();
+                        let c = ctx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(JobResult::Driver(crate::sensors::win::install_driver()));
+                            c.request_repaint();
+                        });
+                    }
+                }
+                Action::OpenSensorLogs => {
+                    let dir = crate::sensors::log_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    update::open_url(&dir.display().to_string());
+                }
                 Action::SelectDrive(i) => {
                     self.selected = i;
                     self.view = View::Drive;
@@ -764,6 +842,8 @@ impl App {
                         if let Some(dir) = history::default_dir() {
                             history::clear(&dir);
                         }
+                        crate::sensors::clear_history();
+                        self.sys_file = None;
                         self.history_cache.clear();
                         self.clear_confirm = None;
                         self.toast("History cleared", None);
@@ -856,6 +936,10 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.monitor.refresh();
         }
+        if self.view == View::System {
+            self.sensors.ping_fast();
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if self.view == View::Drive && self.tab == DriveTab::SelfTest {
             if let Some(i) = self.selected_disk().map(|d| d.index) {
                 self.poll_selftest(i, false);
@@ -900,6 +984,8 @@ impl eframe::App for App {
 /// Per-frame data for the central area that needs `&mut self` to compute.
 #[derive(Default)]
 struct ViewData {
+    sys: Option<crate::sensors::SensorState>,
+    sys_series: Vec<crate::sensors::SysPoint>,
     spark: Vec<i32>,
     history: Vec<Record>,
     selftest: Option<selftest::Status>,
@@ -908,6 +994,12 @@ struct ViewData {
 impl App {
     fn prepare_view(&mut self) -> ViewData {
         let mut vd = ViewData::default();
+        if self.view == View::System {
+            let st = self.sensor_state();
+            vd.sys_series = self.system_series(&st);
+            vd.sys = Some(st);
+            return vd;
+        }
         if self.view != View::Drive {
             return vd;
         }
@@ -1393,6 +1485,13 @@ impl App {
                 if nav_item(ui, p, "▦", "Overview", badge.as_deref(), self.view == View::Overview) {
                     acts.push(Action::OpenOverview);
                 }
+                if self.s.sensors_page {
+                    ui.add_space(4.0);
+                    let (sub, dot) = self.system_summary(p);
+                    if nav_item_sub(ui, p, "▣", "System", &sub, dot, self.view == View::System) {
+                        acts.push(Action::OpenSystem);
+                    }
+                }
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
@@ -1523,6 +1622,7 @@ impl App {
                             ("Overview".to_string(), sub)
                         }
                         View::Settings => ("Settings".to_string(), "Changes save automatically".to_string()),
+                        View::System => self.system_title(),
                         View::Drive => match self.selected_disk() {
                             Some(d) => {
                                 let mut sub = format!(
@@ -1549,6 +1649,30 @@ impl App {
                     });
 
                     if self.view == View::Settings {
+                        return;
+                    }
+                    if self.view == View::System {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(ui, p, "ℹ").on_hover_text("About Flash Health").clicked() {
+                                acts.push(Action::ShowAbout(true));
+                            }
+                            let unit = if self.s.celsius { "°C" } else { "°F" };
+                            if icon_button(ui, p, unit).on_hover_text("Switch temperature unit").clicked() {
+                                acts.push(Action::ToggleUnit);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Reset min / max").size(13.0).color(p.text))
+                                        .fill(p.card)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .rounding(Rounding::same(9.0))
+                                        .min_size(egui::vec2(34.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                acts.push(Action::ResetMinMax);
+                            }
+                        });
                         return;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1655,6 +1779,13 @@ impl App {
                     }
                     View::Settings => {
                         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.settings_view(ui, p, acts, s));
+                    }
+                    View::System => {
+                        if let Some(st) = &vd.sys {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| self.system_view(ui, p, acts, st, &vd.sys_series));
+                        }
                     }
                     View::Drive => {
                         let Some(d) = self.selected_disk() else {
@@ -2838,6 +2969,8 @@ impl App {
                     });
                 });
                 ui.add_space(14.0);
+                self.sensor_settings(ui, p, acts, s);
+                ui.add_space(14.0);
                 card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     section_title(ui, p, "DRIVE THRESHOLDS");
@@ -3357,6 +3490,45 @@ fn nav_item(ui: &mut Ui, p: &Palette, icon: &str, label: &str, badge: Option<&st
         painter.rect_filled(r, Rounding::same(size.y / 2.0), p.soft(p.caution));
         painter.galley(r.min + egui::vec2(8.0, 2.0), galley, p.caution);
     }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Sidebar entry with a second line and a status dot (the System page).
+fn nav_item_sub(ui: &mut Ui, p: &Palette, icon: &str, label: &str, sub: &str, dot: Color32, active: bool) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 46.0), Sense::click());
+    let painter = ui.painter();
+    let fill = if active {
+        p.accent_soft
+    } else if resp.hovered() {
+        p.side_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active { Stroke::new(1.0, p.accent) } else { Stroke::NONE };
+    painter.rect(rect, Rounding::same(10.0), fill, stroke);
+    painter.text(
+        Pos2::new(rect.left() + 18.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        icon,
+        theme::regular(15.0),
+        p.text,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 34.0, rect.center().y - 8.0),
+        Align2::LEFT_CENTER,
+        label,
+        theme::bold(13.5),
+        p.text,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 34.0, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        sub,
+        theme::regular(11.5),
+        p.side_dim,
+    );
+    painter.circle_filled(Pos2::new(rect.right() - 16.0, rect.center().y), 4.0, dot);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 

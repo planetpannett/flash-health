@@ -6,6 +6,7 @@ mod disk;
 mod export;
 mod history;
 mod monitor;
+mod sensors;
 mod settings;
 mod theme;
 mod update;
@@ -23,6 +24,8 @@ Usage:
                                       write a report and exit
   FlashHealth.exe /demo               open with sample drives
   FlashHealth.exe /autostart on|off   turn start-with-Windows on or off
+  FlashHealth.exe /install-sensor-driver
+                                      install PawnIO (needed for CPU temperatures)
 
 /report exit codes: 0 = all Good, 1 = a drive is Caution, 2 = a drive is Bad, 3 = error.
 The format is taken from the file extension when /format is not given.";
@@ -119,6 +122,19 @@ fn main() {
         {
             let ok = disk::windows::set_autostart(on, s.start_minimized).is_ok();
             std::process::exit(if ok { 0 } else { 1 });
+        }
+        #[cfg(not(windows))]
+        return;
+    }
+
+    // Used by the installer: install the PawnIO sensor driver.
+    if has_flag(&args, &["/install-sensor-driver", "--install-sensor-driver"]) {
+        #[cfg(windows)]
+        {
+            if sensors::win::pawnio_version().is_some() {
+                std::process::exit(0);
+            }
+            std::process::exit(if sensors::win::install_driver().is_ok() { 0 } else { 1 });
         }
         #[cfg(not(windows))]
         return;

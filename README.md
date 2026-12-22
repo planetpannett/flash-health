@@ -23,6 +23,11 @@ light, dark and automatic (follows Windows) themes.
 - **Export** to text, HTML, PDF, CSV, history CSV or a PNG screenshot (saved in Documents\Flash Health)
 - NVMe **PCIe link speed**, storage pools, light / dark / auto theme, adjustable **interface size**
 - Frameless window with its own minimise / maximise / close buttons
+- **System page** (new in 1.2): live CPU and graphics card temperatures, load, clocks, power and fan, per-core
+  (Intel) or per-chiplet (AMD) temperatures, min/max, memory and network, and a CPU/GPU temperature history
+  chart (1 hour to All). Limits and hot-CPU/GPU alerts in Settings, the tray icon can show the CPU or GPU
+  temperature, and readings can be logged to CSV. Written in Rust only: NVIDIA cards through the driver's NVML,
+  CPU temperatures through the signed PawnIO driver (the setup offers to install it)
 - **Update check**: looks for a newer release on GitHub at launch (can be turned off in Settings), shows
   "↑ x.y.z available" next to the version number and can download and run the new setup for you
 - **Command line**: `FlashHealth.exe /report C:\report.html [/format html|pdf|csv|txt|history] [/drive 2]`
@@ -64,6 +69,8 @@ processes.
 | `src/disk/mod.rs` | Drive model, attribute names, health rules, text report, unit tests |
 | `src/disk/demo.rs` | Sample drives for `--demo` |
 | `src/app.rs` | The interface (egui) |
+| `src/app/system.rs` | System page and its settings |
+| `src/sensors/` | CPU / GPU / memory / network sensors (NVML, PawnIO, performance counters) |
 | `src/theme.rs` | Light/dark palettes and fonts (Segoe UI) |
 | `assets/` | Logo (SVG, ICO, PNG) |
 | `src/bin/setup.rs` | Setup wizard and uninstaller (egui) |
