@@ -32,7 +32,7 @@ extern "system" {
     fn DeviceIoControl(
         h: HANDLE,
         code: u32,
-        inb: *const c_void,
+        inb: *mut c_void,
         insize: u32,
         outb: *mut c_void,
         outsize: u32,
@@ -427,7 +427,7 @@ impl PawnIo {
             DeviceIoControl(
                 h,
                 IOCTL_PIO_LOAD_BINARY,
-                module.as_ptr() as *const c_void,
+                module.as_ptr() as *mut c_void,
                 module.len() as u32,
                 null_mut(),
                 0,
@@ -458,7 +458,7 @@ impl PawnIo {
             DeviceIoControl(
                 self.handle,
                 IOCTL_PIO_EXECUTE_FN,
-                inb.as_ptr() as *const c_void,
+                inb.as_ptr() as *mut c_void,
                 inb.len() as u32,
                 out.as_mut_ptr() as *mut c_void,
                 (out.len() * 8) as u32,
