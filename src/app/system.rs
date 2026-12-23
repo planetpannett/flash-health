@@ -379,6 +379,78 @@ impl App {
         ui.add_space(8.0);
     }
 
+    /// The CPU and GPU cards at the top of the Overview, with a "SYSTEM"
+    /// heading. Clicking a card opens the System page.
+    pub(super) fn overview_system_cards(&self, ui: &mut Ui, p: &Palette, acts: &mut Vec<Action>) {
+        let s = &self.s;
+        let st = self.sensor_state();
+        let snap = st.latest.as_ref();
+        let mut cards: Vec<MiniChip> = Vec::new();
+        if s.sensor_cpu {
+            let c = snap.and_then(|x| x.cpu.as_ref());
+            let clock = c.and_then(|c| c.clock_mhz).map(|v| {
+                if v >= 1000.0 {
+                    format!("{:.2} GHz", v / 1000.0)
+                } else {
+                    format!("{:.0} MHz", v)
+                }
+            });
+            cards.push(MiniChip {
+                label: "CPU",
+                name: c.map(|c| c.name.clone()).unwrap_or_else(|| "Processor".into()),
+                temp: c.and_then(|c| c.temp),
+                warn: s.cpu_warn,
+                crit: s.cpu_crit,
+                stats: [
+                    ("Load", c.and_then(|c| c.load).map(|v| format!("{:.0} %", v))),
+                    ("Clock", clock),
+                    ("Power", c.and_then(|c| c.power_w).map(|v| format!("{:.0} W", v))),
+                    ("Max", st.cpu_max.map(|v| deg(v, s.celsius))),
+                ],
+                note: c.and_then(|c| c.note.clone()),
+            });
+        }
+        if s.sensor_gpu {
+            let g = snap.and_then(|x| x.gpu.as_ref());
+            cards.push(MiniChip {
+                label: "GPU",
+                name: g
+                    .map(|g| g.name.clone())
+                    .or_else(|| snap.and_then(|x| x.gpu_note.as_ref()).map(|_| "No supported graphics card".to_string()))
+                    .unwrap_or_else(|| "Graphics card".into()),
+                temp: g.and_then(|g| g.temp),
+                warn: s.gpu_warn,
+                crit: s.gpu_crit,
+                stats: [
+                    ("Load", g.and_then(|g| g.load).map(|v| format!("{:.0} %", v))),
+                    ("Clock", g.and_then(|g| g.clock_mhz).map(|v| format!("{:.0} MHz", v))),
+                    ("Power", g.and_then(|g| g.power_w).map(|v| format!("{:.0} W", v))),
+                    ("Fan", g.and_then(|g| g.fan_pct).map(|v| format!("{:.0} %", v))),
+                ],
+                note: None,
+            });
+        }
+        if cards.is_empty() {
+            return;
+        }
+        group_heading(ui, p, "SYSTEM");
+        ui.add_space(6.0);
+        let n = cards.len();
+        let cols = if n == 2 && ui.available_width() > 700.0 { 2 } else { 1 };
+        for row in cards.chunks(cols) {
+            ui.columns(cols, |cs| {
+                for (j, c) in row.iter().enumerate() {
+                    if mini_chip_card(&mut cs[j], p, c, s.celsius) {
+                        acts.push(Action::OpenSystem);
+                    }
+                }
+            });
+            ui.add_space(14.0);
+        }
+        group_heading(ui, p, "STORAGE");
+        ui.add_space(6.0);
+    }
+
     /// Settings › System sensors (right column).
     pub(super) fn sensor_settings(&self, ui: &mut Ui, p: &Palette, acts: &mut Vec<Action>, s: &mut Settings) {
         let st = self.sensor_state();
@@ -389,6 +461,9 @@ impl App {
                 toggle(ui, p, &mut s.sensors_page, true);
             });
             let en = s.sensors_page;
+            setting_row(ui, p, "Show CPU and GPU on Overview", "Two small cards above your drives", true, |ui| {
+                toggle(ui, p, &mut s.overview_system, en);
+            });
             setting_row(ui, p, "Processor (CPU)", "Temperature, load, clock and power", true, |ui| {
                 toggle(ui, p, &mut s.sensor_cpu, en);
             });
@@ -743,4 +818,77 @@ fn demo_history(now: i64) -> Vec<SysPoint> {
             }
         })
         .collect()
+}
+
+/// Compact CPU / GPU card for the Overview.
+struct MiniChip {
+    label: &'static str,
+    name: String,
+    temp: Option<f32>,
+    warn: i32,
+    crit: i32,
+    stats: [(&'static str, Option<String>); 4],
+    note: Option<String>,
+}
+
+/// "SYSTEM" / "STORAGE" heading with a rule to the right.
+fn group_heading(ui: &mut Ui, p: &Palette, text: &str) {
+    ui.horizontal(|ui| {
+        section_title(ui, p, text);
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(egui::vec2(w, 12.0), Sense::hover());
+        ui.painter().line_segment(
+            [Pos2::new(r.left() + 4.0, r.center().y), Pos2::new(r.right(), r.center().y)],
+            Stroke::new(1.0, p.track),
+        );
+    });
+}
+
+/// Returns true when clicked.
+fn mini_chip_card(ui: &mut Ui, p: &Palette, c: &MiniChip, celsius: bool) -> bool {
+    let (col, status) = level_color(p, c.temp, c.warn, c.crit);
+    let resp = card_frame(p).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let frac = c.temp.map(|t| t / 100.0).unwrap_or(0.0);
+            let center = c.temp.map(|t| deg(t, celsius)).unwrap_or_else(|| "--".into());
+            ring(ui, p, 58.0, 6.0, frac, col, &center, "");
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - 70.0).max(80.0));
+                ui.label(RichText::new(c.label).font(theme::bold(11.0)).color(p.text_dim));
+                ui.add(egui::Label::new(RichText::new(&c.name).font(theme::bold(14.0)).color(p.text)).truncate());
+                let line = match (&c.note, c.temp) {
+                    (Some(n), None) => RichText::new(n).size(11.5).color(p.text_dim),
+                    _ => RichText::new(status).font(theme::bold(12.0)).color(col),
+                };
+                ui.add(egui::Label::new(line).truncate());
+            });
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                ui.label(RichText::new("Details ›").font(theme::bold(12.5)).color(p.accent));
+            });
+        });
+        ui.add_space(4.0);
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(egui::vec2(w, 40.0), Sense::hover());
+        let painter = ui.painter();
+        painter.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, p.track));
+        for (k, (label, value)) in c.stats.iter().enumerate() {
+            let x = r.left() + w * (k as f32 / 4.0);
+            painter.text(Pos2::new(x, r.top() + 8.0), Align2::LEFT_TOP, *label, theme::regular(11.0), p.text_dim);
+            painter.text(
+                Pos2::new(x, r.top() + 22.0),
+                Align2::LEFT_TOP,
+                value.as_deref().unwrap_or("--"),
+                theme::bold(13.5),
+                p.text,
+            );
+        }
+    });
+    let click = ui.interact(resp.response.rect, ui.id().with(("mini-chip", c.label)), Sense::click());
+    if click.hovered() {
+        ui.painter()
+            .rect_stroke(resp.response.rect, Rounding::same(14.0), Stroke::new(1.0, p.accent));
+    }
+    click.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }

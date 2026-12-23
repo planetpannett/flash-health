@@ -1248,7 +1248,13 @@ fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, enabled: bool) -> bool {
 }
 
 /// A settings row: label + description on the left, a control on the right.
+/// One settings row: label and description on the left, its control on the
+/// right. The control's width is remembered from the last frame; when the
+/// text would be squeezed below ~190 px the control moves onto its own line
+/// under the text instead, so nothing is cut off.
 fn setting_row(ui: &mut Ui, p: &Palette, label: &str, desc: &str, indent: bool, add: impl FnOnce(&mut Ui)) {
+    const GAP: f32 = 16.0;
+    const MIN_TEXT: f32 = 190.0;
     let r = ui.available_rect_before_wrap();
     ui.painter().line_segment(
         [Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top())],
@@ -1262,20 +1268,50 @@ fn setting_row(ui: &mut Ui, p: &Palette, label: &str, desc: &str, indent: bool, 
         ),
     );
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if indent {
-            ui.add_space(14.0);
+    let width_id = ui.id().with(("setting-row-control", label, desc));
+    let control_w: f32 = ui.data(|d| d.get_temp(width_id)).unwrap_or(150.0);
+    let indent_w = if indent { 14.0 } else { 0.0 };
+    let side_by_side = ui.available_width() - indent_w - control_w - GAP >= MIN_TEXT;
+    let text = |ui: &mut Ui| {
+        ui.label(RichText::new(label).font(theme::bold(13.5)).color(p.text));
+        if !desc.is_empty() {
+            ui.label(RichText::new(desc).size(12.0).color(p.text_dim));
         }
-        let text_w = (ui.available_width() - 150.0).max(120.0);
-        ui.vertical(|ui| {
-            ui.set_max_width(text_w);
-            ui.label(RichText::new(label).font(theme::bold(13.5)).color(p.text));
-            if !desc.is_empty() {
-                ui.label(RichText::new(desc).size(12.0).color(p.text_dim));
-            }
+    };
+    let used = if side_by_side {
+        ui.horizontal(|ui| {
+            ui.add_space(indent_w);
+            let text_w = (ui.available_width() - control_w - GAP).max(MIN_TEXT);
+            ui.vertical(|ui| {
+                ui.set_max_width(text_w);
+                text(ui);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                add(ui);
+                ui.min_rect().width()
+            })
+            .inner
+        })
+        .inner
+    } else {
+        ui.horizontal(|ui| {
+            ui.add_space(indent_w);
+            ui.vertical(|ui| text(ui));
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), add);
-    });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                add(ui);
+                ui.min_rect().width()
+            })
+            .inner
+        })
+        .inner
+    };
+    if (used - control_w).abs() > 1.0 {
+        ui.data_mut(|d| d.insert_temp(width_id, used));
+        ui.ctx().request_repaint();
+    }
     ui.add_space(8.0);
 }
 
@@ -1619,6 +1655,12 @@ impl App {
                             if let Some(h) = hottest {
                                 sub.push_str(&format!(" · hottest {}", disk::format_temp(h, self.s.celsius)));
                             }
+                            if self.s.sensors_page && self.s.overview_system {
+                                let (sys, _) = self.system_summary(p);
+                                if sys.contains('°') {
+                                    sub.push_str(&format!(" · {}", sys));
+                                }
+                            }
                             ("Overview".to_string(), sub)
                         }
                         View::Settings => ("Settings".to_string(), "Changes save automatically".to_string()),
@@ -1867,6 +1909,9 @@ impl App {
 
     fn overview(&self, ui: &mut Ui, p: &Palette, acts: &mut Vec<Action>) {
         ui.add_space(4.0);
+        if self.s.sensors_page && self.s.overview_system {
+            self.overview_system_cards(ui, p, acts);
+        }
         if self.disks.is_empty() {
             ui.label(
                 RichText::new(if self.scanning {
@@ -2707,6 +2752,53 @@ impl App {
                 let ui = &mut cols[0];
                 card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    section_title(ui, p, "APPEARANCE");
+                    setting_row(ui, p, "Theme", "Auto follows your Windows setting", false, |ui| {
+                        segmented(
+                            ui,
+                            p,
+                            &mut s.theme,
+                            &[
+                                (ThemeMode::Light, "Light"),
+                                (ThemeMode::Dark, "Dark"),
+                                (ThemeMode::System, "Auto"),
+                            ],
+                        );
+                    });
+                    let pct = (s.ui_scale * 100.0).round() as i32;
+                    setting_row(
+                        ui,
+                        p,
+                        "Interface size",
+                        "Makes text and controls bigger or smaller (Ctrl + / Ctrl − also work)",
+                        false,
+                        |ui| {
+                            if icon_button(ui, p, "+").on_hover_text("Bigger").clicked() {
+                                s.ui_scale = ((s.ui_scale * 10.0).round() / 10.0 + 0.1).min(1.6);
+                            }
+                            ui.label(RichText::new(format!("{}%", pct)).font(theme::bold(13.5)).color(p.text));
+                            if icon_button(ui, p, "−").on_hover_text("Smaller").clicked() {
+                                s.ui_scale = ((s.ui_scale * 10.0).round() / 10.0 - 0.1).max(0.8);
+                            }
+                            if pct != 100
+                                && ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Reset").size(12.0).color(p.accent))
+                                            .frame(false),
+                                    )
+                                    .clicked()
+                            {
+                                s.ui_scale = 1.0;
+                            }
+                        },
+                    );
+                    setting_row(ui, p, "Temperature unit", "", false, |ui| {
+                        segmented(ui, p, &mut s.celsius, &[(true, "°C"), (false, "°F")]);
+                    });
+                });
+                ui.add_space(14.0);
+                card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     section_title(ui, p, "STARTUP & TRAY");
                     let busy = if self.autostart_busy { " (updating…)" } else { "" };
                     let desc = format!("Opens with admin rights and no UAC prompt when you sign in{}", busy);
@@ -2823,57 +2915,6 @@ impl App {
                 ui.add_space(14.0);
                 card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    section_title(ui, p, "APPEARANCE");
-                    setting_row(ui, p, "Theme", "Auto follows your Windows setting", false, |ui| {
-                        segmented(
-                            ui,
-                            p,
-                            &mut s.theme,
-                            &[
-                                (ThemeMode::Light, "Light"),
-                                (ThemeMode::Dark, "Dark"),
-                                (ThemeMode::System, "Auto"),
-                            ],
-                        );
-                    });
-                    let pct = (s.ui_scale * 100.0).round() as i32;
-                    setting_row(
-                        ui,
-                        p,
-                        "Interface size",
-                        "Makes text and controls bigger or smaller (Ctrl + / Ctrl − also work)",
-                        false,
-                        |ui| {
-                            if icon_button(ui, p, "+").on_hover_text("Bigger").clicked() {
-                                s.ui_scale = ((s.ui_scale * 10.0).round() / 10.0 + 0.1).min(1.6);
-                            }
-                            ui.label(RichText::new(format!("{}%", pct)).font(theme::bold(13.5)).color(p.text));
-                            if icon_button(ui, p, "−").on_hover_text("Smaller").clicked() {
-                                s.ui_scale = ((s.ui_scale * 10.0).round() / 10.0 - 0.1).max(0.8);
-                            }
-                            if pct != 100
-                                && ui
-                                    .add(
-                                        egui::Button::new(RichText::new("Reset").size(12.0).color(p.accent))
-                                            .frame(false),
-                                    )
-                                    .clicked()
-                            {
-                                s.ui_scale = 1.0;
-                            }
-                        },
-                    );
-                    setting_row(ui, p, "Temperature unit", "", false, |ui| {
-                        segmented(ui, p, &mut s.celsius, &[(true, "°C"), (false, "°F")]);
-                    });
-                });
-            }
-
-            // Right column.
-            {
-                let ui = &mut cols[1];
-                card_frame(p).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
                     section_title(ui, p, "MONITORING & HISTORY");
                     setting_row(
                         ui,
@@ -2969,6 +3010,112 @@ impl App {
                     });
                 });
                 ui.add_space(14.0);
+                card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    section_title(ui, p, "ABOUT");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                            self.logo.id(),
+                            egui::vec2(44.0, 44.0),
+                        )));
+                        ui.vertical(|ui| {
+                            ui.set_max_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Flash Health {}", env!("CARGO_PKG_VERSION")))
+                                        .font(theme::bold(14.0))
+                                        .color(p.text),
+                                );
+                                self.update_pill(ui, p, acts);
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "S.M.A.R.T. interpretation based on CrystalDiskInfo by hiyohiyo (MIT License).",
+                                    )
+                                    .size(12.0)
+                                    .color(p.text_dim),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
+                    setting_row(
+                        ui,
+                        p,
+                        "Check for updates on launch",
+                        "Looks for a newer release on GitHub each time Flash Health starts",
+                        false,
+                        |ui| {
+                            toggle(ui, p, &mut s.check_updates, true);
+                        },
+                    );
+                    let status = match &self.update {
+                        UpdateState::Idle => "Not checked yet".to_string(),
+                        UpdateState::Checking => "Checking GitHub…".to_string(),
+                        UpdateState::UpToDate => "You have the latest version".to_string(),
+                        UpdateState::Available(r) => format!("Version {} is available", r.version),
+                        UpdateState::Downloading(r) => format!("Downloading version {}…", r.version),
+                        UpdateState::Failed(e) => e.clone(),
+                    };
+                    setting_row(ui, p, "Updates", &status, false, |ui| {
+                        let busy = matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_));
+                        if let UpdateState::Available(_) = self.update {
+                            if primary_button(ui, p, "Update").clicked() {
+                                acts.push(Action::ShowUpdate(true));
+                            }
+                        } else if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(RichText::new("Check now").size(13.0).color(p.text))
+                                    .fill(p.card)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(egui::vec2(96.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            acts.push(Action::CheckUpdates);
+                        }
+                    });
+                    setting_row(ui, p, "Releases", "Every version and its notes on GitHub", false, |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Open on GitHub ↗").size(13.0).color(p.accent))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            acts.push(Action::OpenUrl(update::releases_url()));
+                        }
+                    });
+                    setting_row(
+                        ui,
+                        p,
+                        "Command line",
+                        "FlashHealth.exe /report <file> [/format txt|html|pdf|csv|history] [/drive <n>]",
+                        false,
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Copy").size(13.0).color(p.accent)).frame(false),
+                                )
+                                .on_hover_text("Copy the example command")
+                                .clicked()
+                            {
+                                ui.ctx().output_mut(|o| {
+                                    o.copied_text = "FlashHealth.exe /report \"%USERPROFILE%\\Documents\\Flash Health report.html\"".into()
+                                });
+                            }
+                        },
+                    );
+                });
+            }
+
+            // Right column.
+            {
+                let ui = &mut cols[1];
                 self.sensor_settings(ui, p, acts, s);
                 ui.add_space(14.0);
                 card_frame(p).show(ui, |ui| {
@@ -3131,108 +3278,6 @@ impl App {
                             s.overrides.insert(key.clone(), o);
                         }
                     }
-                });
-                ui.add_space(14.0);
-                card_frame(p).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    section_title(ui, p, "ABOUT");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                            self.logo.id(),
-                            egui::vec2(44.0, 44.0),
-                        )));
-                        ui.vertical(|ui| {
-                            ui.set_max_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Flash Health {}", env!("CARGO_PKG_VERSION")))
-                                        .font(theme::bold(14.0))
-                                        .color(p.text),
-                                );
-                                self.update_pill(ui, p, acts);
-                            });
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "S.M.A.R.T. interpretation based on CrystalDiskInfo by hiyohiyo (MIT License).",
-                                    )
-                                    .size(12.0)
-                                    .color(p.text_dim),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    });
-                    ui.add_space(8.0);
-                    setting_row(
-                        ui,
-                        p,
-                        "Check for updates on launch",
-                        "Looks for a newer release on GitHub each time Flash Health starts",
-                        false,
-                        |ui| {
-                            toggle(ui, p, &mut s.check_updates, true);
-                        },
-                    );
-                    let status = match &self.update {
-                        UpdateState::Idle => "Not checked yet".to_string(),
-                        UpdateState::Checking => "Checking GitHub…".to_string(),
-                        UpdateState::UpToDate => "You have the latest version".to_string(),
-                        UpdateState::Available(r) => format!("Version {} is available", r.version),
-                        UpdateState::Downloading(r) => format!("Downloading version {}…", r.version),
-                        UpdateState::Failed(e) => e.clone(),
-                    };
-                    setting_row(ui, p, "Updates", &status, false, |ui| {
-                        let busy = matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_));
-                        if let UpdateState::Available(_) = self.update {
-                            if primary_button(ui, p, "Update").clicked() {
-                                acts.push(Action::ShowUpdate(true));
-                            }
-                        } else if ui
-                            .add_enabled(
-                                !busy,
-                                egui::Button::new(RichText::new("Check now").size(13.0).color(p.text))
-                                    .fill(p.card)
-                                    .stroke(Stroke::new(1.0, p.border))
-                                    .rounding(Rounding::same(8.0))
-                                    .min_size(egui::vec2(96.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            acts.push(Action::CheckUpdates);
-                        }
-                    });
-                    setting_row(ui, p, "Releases", "Every version and its notes on GitHub", false, |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Open on GitHub ↗").size(13.0).color(p.accent))
-                                    .frame(false),
-                            )
-                            .clicked()
-                        {
-                            acts.push(Action::OpenUrl(update::releases_url()));
-                        }
-                    });
-                    setting_row(
-                        ui,
-                        p,
-                        "Command line",
-                        "FlashHealth.exe /report <file> [/format txt|html|pdf|csv|history] [/drive <n>]",
-                        false,
-                        |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("Copy").size(13.0).color(p.accent)).frame(false),
-                                )
-                                .on_hover_text("Copy the example command")
-                                .clicked()
-                            {
-                                ui.ctx().output_mut(|o| {
-                                    o.copied_text = "FlashHealth.exe /report \"%USERPROFILE%\\Documents\\Flash Health report.html\"".into()
-                                });
-                            }
-                        },
-                    );
                 });
             }
         });

@@ -55,6 +55,8 @@ pub struct Settings {
 
     /// System page: CPU / graphics card / memory / network sensors.
     pub sensors_page: bool,
+    /// Small CPU / GPU cards at the top of the Overview.
+    pub overview_system: bool,
     pub sensor_cpu: bool,
     pub sensor_gpu: bool,
     /// Seconds between readings while the System page is open.
@@ -95,6 +97,7 @@ impl Default for Settings {
             history_days: 365,
             check_updates: true,
             sensors_page: true,
+            overview_system: true,
             sensor_cpu: true,
             sensor_gpu: true,
             sensor_rate_s: 2,
@@ -161,6 +164,7 @@ impl Settings {
                 "history_days" => self.history_days = v.parse().unwrap_or(365),
                 "check_updates" => self.check_updates = on,
                 "sensors_page" => self.sensors_page = on,
+                "overview_system" => self.overview_system = on,
                 "sensor_cpu" => self.sensor_cpu = on,
                 "sensor_gpu" => self.sensor_gpu = on,
                 "sensor_rate_s" => self.sensor_rate_s = v.parse::<u32>().unwrap_or(2).clamp(1, 10),
@@ -222,8 +226,9 @@ impl Settings {
             b(self.check_updates)
         );
         t.push_str(&format!(
-            "sensors_page={}\nsensor_cpu={}\nsensor_gpu={}\nsensor_rate_s={}\ncpu_warn={}\ncpu_crit={}\ngpu_warn={}\ngpu_crit={}\ntray_shows={}\nalert_cpu={}\nalert_gpu={}\nsensor_log={}\n",
+            "sensors_page={}\noverview_system={}\nsensor_cpu={}\nsensor_gpu={}\nsensor_rate_s={}\ncpu_warn={}\ncpu_crit={}\ngpu_warn={}\ngpu_crit={}\ntray_shows={}\nalert_cpu={}\nalert_gpu={}\nsensor_log={}\n",
             b(self.sensors_page),
+            b(self.overview_system),
             b(self.sensor_cpu),
             b(self.sensor_gpu),
             self.sensor_rate_s,
@@ -302,6 +307,7 @@ mod tests {
         s.tray_shows = 2;
         s.gpu_warn = 80;
         s.sensor_log = true;
+        s.overview_system = false;
         s.overrides.insert(
             "WDC WD40|WD-123".into(),
             DriveOverride {
@@ -321,6 +327,7 @@ mod tests {
         assert_eq!(t.tray_shows, 2);
         assert_eq!(t.gpu_warn, 80);
         assert!(t.sensor_log && t.sensors_page);
+        assert!(!t.overview_system);
         assert_eq!(t.override_for("WDC WD40|WD-123").temp_warn, Some(48));
         assert_eq!(t.override_for("WDC WD40|WD-123").sector_caution, Some(5));
         assert!(t.override_for("WDC WD40|WD-123").ignore);
